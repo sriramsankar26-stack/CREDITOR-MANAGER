@@ -68,6 +68,8 @@
         .report-table th { background:var(--surface2); font-weight:600; }
         .report-table tr:hover td { background:var(--surface2); }
         .empty-state { text-align:center; padding:32px; color:var(--text3); }
+        .tag { font-size:0.65rem; padding:5px 10px; border-radius:14px; background:var(--surface2); color:var(--text2); cursor:pointer; border:1px solid transparent; }
+        .tag.active-tag { background:var(--primary); color:#fff; border-color:var(--primary); }
         @media print { body { background:#fff; color:#000; } .app-header, .tab-nav, .modal-overlay, .btn, .report-filter-bar button { display:none; } .main-content { padding:0; } }
     </style>
 </head>
@@ -136,6 +138,7 @@
         firebase.initializeApp(firebaseConfig);
         const auth = firebase.auth();
         const db = firebase.firestore();
+        const FieldValue = firebase.firestore.FieldValue;
 
         let currentUser = null;
         let appData = {
@@ -147,7 +150,11 @@
 
         // ----- HELPERS -----
         const fc = v => '₹' + (parseFloat(v)||0).toLocaleString('en-IN',{minimumFractionDigits:2});
-        const fd = d => d ? new Date(d).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'}) : '—';
+        const fd = d => {
+            if (!d) return '—';
+            const date = new Date(d);
+            return date.toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' });
+        };
         const todayStr = () => new Date().toISOString().split('T')[0];
         const isOverdue = due => { if(!due) return false; const d=new Date(due); d.setHours(0,0,0,0); const t=new Date(todayStr()); t.setHours(0,0,0,0); return d<t; };
         const getTotalPaid = invId => {
@@ -217,29 +224,64 @@
             refreshAll();
         }
 
+        // ----- ATOMIC COUNTER INCREMENT -----
         async function getNextId(type) {
             const uid = currentUser.uid;
             const fieldMap = { creditor:'creditor', invoice:'invoice', payment:'payment', debitNote:'debitNote', entry:'entry' };
             const field = fieldMap[type];
             const ref = db.collection('counters').doc(uid);
-            const doc = await ref.get();
-            if (!doc.exists) {
-                const init = { creditor:1, invoice:1, payment:1, debitNote:1, entry:1 };
-                await ref.set(init);
-                appData.nextIds = init;
-                if (type==='entry') appData.entryCounter = 1;
-                return 1;
+            // Use a transaction to atomically increment and return the new value
+            try {
+                const newValue = await db.runTransaction(async (transaction) => {
+                    const doc = await transaction.get(ref);
+                    let current = 1;
+                    if (doc.exists) {
+                        current = doc.data()[field] || 1;
+                    }
+                    const next = current + 1;
+                    transaction.set(ref, { [field]: next }, { merge: true });
+                    return next;
+                });
+                appData.nextIds[field] = newValue;
+                if (type === 'entry') appData.entryCounter = newValue;
+                return newValue; // return the new value as the ID
+            } catch (e) {
+                console.error('Transaction failed: ', e);
+                // Fallback to simple increment (may not be atomic but works)
+                const doc = await ref.get();
+                let cur = 1;
+                if (doc.exists) cur = doc.data()[field] || 1;
+                const next = cur + 1;
+                await ref.set({ [field]: next }, { merge: true });
+                appData.nextIds[field] = next;
+                if (type === 'entry') appData.entryCounter = next;
+                return next;
             }
-            const cur = doc.data()[field] || 1;
-            await ref.update({ [field]: cur+1 });
-            appData.nextIds[field] = cur+1;
-            if (type==='entry') appData.entryCounter = cur+1;
-            return cur;
         }
 
-        // ----- CRUD OPERATIONS -----
+        // ----- DUPLICATE CHECKS & CRUD -----
+        function checkDuplicateCreditor(name, excludeId = null) {
+            return appData.creditors.some(c => c.name.toLowerCase() === name.toLowerCase() && c.id !== excludeId);
+        }
+        function checkDuplicateInvoiceNumber(invoiceNumber, excludeId = null) {
+            return appData.invoices.some(inv => inv.invoiceNumber.toLowerCase() === invoiceNumber.toLowerCase() && inv.id !== excludeId);
+        }
+        function checkDuplicatePaymentAllocations(allocations, excludeId = null) {
+            return appData.payments.some(p => {
+                if (p.id === excludeId) return false;
+                if (!p.allocations || p.allocations.length !== allocations.length) return false;
+                const sortedA = [...p.allocations].sort((a,b)=>a.invoiceId.localeCompare(b.invoiceId));
+                const sortedB = [...allocations].sort((a,b)=>a.invoiceId.localeCompare(b.invoiceId));
+                return sortedA.every((a,i) => a.invoiceId === sortedB[i].invoiceId && Math.abs(parseFloat(a.amount)-parseFloat(sortedB[i].amount)) < 0.001);
+            });
+        }
+
         async function saveCreditor(cred) {
-            if (!currentUser) return;
+            if (!currentUser) return false;
+            if (checkDuplicateCreditor(cred.name, cred.id)) {
+                showToast('A creditor with this name already exists');
+                return false;
+            }
             const uid = currentUser.uid;
             if (cred.id) await db.collection('creditors').doc(cred.id).set(cred, { merge: true });
             else {
@@ -248,6 +290,7 @@
                 await db.collection('creditors').doc(newId).set(cred);
             }
             await loadAllData();
+            return true;
         }
         async function deleteCreditor(id) {
             await db.collection('creditors').doc(id).delete();
@@ -266,7 +309,11 @@
             showToast('Creditor deleted');
         }
         async function saveInvoice(inv) {
-            if (!currentUser) return;
+            if (!currentUser) return false;
+            if (checkDuplicateInvoiceNumber(inv.invoiceNumber, inv.id)) {
+                showToast('An invoice with this number already exists');
+                return false;
+            }
             const uid = currentUser.uid;
             if (inv.id) await db.collection('invoices').doc(inv.id).set(inv, { merge: true });
             else {
@@ -275,6 +322,7 @@
                 await db.collection('invoices').doc(newId).set(inv);
             }
             await loadAllData();
+            return true;
         }
         async function deleteInvoice(id) {
             await db.collection('invoices').doc(id).delete();
@@ -288,7 +336,11 @@
             showToast('Invoice deleted');
         }
         async function savePayment(pay) {
-            if (!currentUser) return;
+            if (!currentUser) return false;
+            if (checkDuplicatePaymentAllocations(pay.allocations, pay.id)) {
+                showToast('An identical payment already exists');
+                return false;
+            }
             const uid = currentUser.uid;
             if (pay.id) await db.collection('payments').doc(pay.id).set(pay, { merge: true });
             else {
@@ -297,6 +349,7 @@
                 await db.collection('payments').doc(newId).set(pay);
             }
             await loadAllData();
+            return true;
         }
         async function deletePayment(id) {
             await db.collection('payments').doc(id).delete();
@@ -304,7 +357,9 @@
             showToast('Payment deleted');
         }
         async function saveDebitNote(dn) {
-            if (!currentUser) return;
+            if (!currentUser) return false;
+            const duplicate = appData.debitNotes.some(d => d.debitNoteNumber.toLowerCase() === dn.debitNoteNumber.toLowerCase() && d.id !== dn.id);
+            if (duplicate) { showToast('A debit note with this number already exists'); return false; }
             const uid = currentUser.uid;
             if (dn.id) await db.collection('debitNotes').doc(dn.id).set(dn, { merge: true });
             else {
@@ -313,6 +368,7 @@
                 await db.collection('debitNotes').doc(newId).set(dn);
             }
             await loadAllData();
+            return true;
         }
         async function deleteDebitNote(id) {
             await db.collection('debitNotes').doc(id).delete();
@@ -348,11 +404,8 @@
             e.preventDefault();
             const btn = document.getElementById('authSubmit');
             const link = document.getElementById('switchMode');
-            if (btn.innerText === 'Log In') {
-                btn.innerText = 'Sign Up'; link.innerText = 'Already have an account?';
-            } else {
-                btn.innerText = 'Log In'; link.innerText = 'Create account';
-            }
+            if (btn.innerText === 'Log In') { btn.innerText = 'Sign Up'; link.innerText = 'Already have an account?'; }
+            else { btn.innerText = 'Log In'; link.innerText = 'Create account'; }
         });
         async function logout() { await auth.signOut(); }
 
@@ -400,6 +453,7 @@
         }
 
         // ----- CREDITORS -----
+        function sortCreditorsAlpha(list) { return list.sort((a,b) => a.name.localeCompare(b.name)); }
         function renderCreditors() {
             document.getElementById('page-creditors').innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
@@ -410,6 +464,7 @@
             <div id="creditorsList"></div>`;
             const search = (document.getElementById('credSearch')?.value||'').toLowerCase();
             let list = appData.creditors.filter(c=>c.name.toLowerCase().includes(search)||(c.state||'').toLowerCase().includes(search));
+            list = sortCreditorsAlpha(list);
             document.getElementById('creditorsList').innerHTML = list.map(c=>{
                 const out = appData.invoices.filter(inv=>inv.creditorId===c.id).reduce((s,inv)=>s+getOutstanding(inv),0);
                 return `<div class="list-item" onclick="viewCreditor('${c.id}')"><div class="info"><div class="name">${c.name}</div><div class="sub">${c.state||'No state'} · ${c.gstin||''}</div></div><div class="amount ${out>0?'negative':'positive'}">${fc(out)}</div></div>`;
@@ -418,7 +473,7 @@
         window.openCreditorModal = function(editId=null) {
             const c = editId ? appData.creditors.find(x=>x.id===editId) : null;
             openModal(`<h3>${c?'Edit':'Add'} Creditor</h3>
-                <form onsubmit="handleSaveCreditor(event,'${editId||''}')" style="display:flex;flex-direction:column;gap:12px;">
+                <form onsubmit="return handleSaveCreditor(event,'${editId||''}')" style="display:flex;flex-direction:column;gap:12px;">
                     <div class="form-grid"><div class="form-group"><label>Name *</label><input id="cName" value="${c?.name||''}" required></div><div class="form-group"><label>State *</label><input id="cState" value="${c?.state||''}" required></div><div class="form-group"><label>GSTIN</label><input id="cGstin" value="${c?.gstin||''}"></div></div>
                     <button type="submit" class="btn btn-primary">Save</button>
                 </form>`);
@@ -426,10 +481,11 @@
         window.handleSaveCreditor = async function(e, editId) {
             e.preventDefault();
             const cred = { name: document.getElementById('cName').value.trim(), state: document.getElementById('cState').value.trim(), gstin: document.getElementById('cGstin').value.trim() };
-            if (!cred.name || !cred.state) return showToast('Name and state required');
+            if (!cred.name || !cred.state) { showToast('Name and state required'); return false; }
             if (editId) cred.id = editId;
-            await saveCreditor(cred);
-            closeModalDirect(); showToast('Saved');
+            const saved = await saveCreditor(cred);
+            if (saved) { closeModalDirect(); showToast('Saved'); }
+            return false;
         };
         window.viewCreditor = function(id) {
             const c = appData.creditors.find(x=>x.id===id); if(!c) return;
@@ -476,11 +532,13 @@
         }
         window.openInvoiceModal = function(editId=null) {
             const inv = editId ? appData.invoices.find(i=>i.id===editId) : null;
-            const credOptions = appData.creditors.map(c=>`<option value="${c.id}" ${inv?.creditorId===c.id?'selected':''}>${c.name} (${c.state})</option>`).join('');
+            const sortedCreds = sortCreditorsAlpha([...appData.creditors]);
+            const credOptions = sortedCreds.map(c=>`<option value="${c.id}" ${inv?.creditorId===c.id?'selected':''}>${c.name} (${c.state})</option>`).join('');
             const termsOptions = ['Net 7','Net 15','Net 30','Net 45','Net 60','Net 90','Immediate'].map(t=>`<option value="${t}" ${inv?.paymentTerms===t?'selected':''}>${t}</option>`).join('');
+            const nextEntry = inv ? inv.entryNumber : appData.entryCounter; // will be updated after save
             openModal(`<h3>${inv?'Edit':'Add'} Invoice</h3>
-                <form onsubmit="handleSaveInvoice(event,'${editId||''}')" style="display:flex;flex-direction:column;gap:12px;">
-                    <div class="form-grid"><div class="form-group"><label>Creditor *</label><select id="iCreditor" onchange="onCreditorChange()" required>${credOptions}</select></div><div class="form-group"><label>Invoice No *</label><input id="iNumber" value="${inv?.invoiceNumber||''}" required></div><div class="form-group"><label>Entry No</label><input id="iEntry" value="${inv?.entryNumber||appData.entryCounter}" readonly></div></div>
+                <form onsubmit="return handleSaveInvoice(event,'${editId||''}')" style="display:flex;flex-direction:column;gap:12px;">
+                    <div class="form-grid"><div class="form-group"><label>Creditor *</label><select id="iCreditor" onchange="onCreditorChange()" required>${credOptions}</select></div><div class="form-group"><label>Invoice No *</label><input id="iNumber" value="${inv?.invoiceNumber||''}" required></div><div class="form-group"><label>Entry No</label><input id="iEntry" value="${nextEntry}" readonly></div></div>
                     <div class="form-group"><label>Description</label><textarea id="iDesc">${inv?.description||''}</textarea></div>
                     <div class="form-grid"><div class="form-group"><label>Taxable Amount *</label><input type="number" step="0.01" id="iTaxable" value="${inv?.taxableAmount||''}" oninput="computeGST()" required></div><div class="form-group"><label>Inter-State?</label><input type="checkbox" id="iIsInter" onchange="computeGST()" ${inv?.isInterState?'checked':''}></div></div>
                     <div class="form-grid"><div class="form-group"><label>IGST (18%)</label><input id="iIGST" readonly></div><div class="form-group"><label>CGST (9%)</label><input id="iCGST" readonly></div><div class="form-group"><label>SGST (9%)</label><input id="iSGST" readonly></div><div class="form-group"><label>Total</label><input id="iTotal" readonly></div></div>
@@ -507,10 +565,16 @@
         };
         window.handleSaveInvoice = async function(e, editId) {
             e.preventDefault(); computeGST();
+            let entryNumber = parseInt(document.getElementById('iEntry').value);
+            // If new invoice, assign the next entry number
+            if (!editId) {
+                entryNumber = await getNextId('entry');
+                document.getElementById('iEntry').value = entryNumber;
+            }
             const inv = {
                 creditorId: document.getElementById('iCreditor').value,
                 invoiceNumber: document.getElementById('iNumber').value.trim(),
-                entryNumber: parseInt(document.getElementById('iEntry').value),
+                entryNumber: entryNumber,
                 description: document.getElementById('iDesc').value.trim(),
                 taxableAmount: parseFloat(document.getElementById('iTaxable').value),
                 isInterState: document.getElementById('iIsInter').checked,
@@ -522,10 +586,11 @@
                 paymentTerms: document.getElementById('iTerms').value,
                 dueDate: document.getElementById('iDueDate').value
             };
-            if (!inv.creditorId || !inv.invoiceNumber || isNaN(inv.taxableAmount)) return showToast('Fill required fields');
+            if (!inv.creditorId || !inv.invoiceNumber || isNaN(inv.taxableAmount)) { showToast('Fill required fields'); return false; }
             if (editId) inv.id = editId;
-            await saveInvoice(inv);
-            closeModalDirect(); showToast('Invoice saved');
+            const saved = await saveInvoice(inv);
+            if (saved) { closeModalDirect(); showToast('Invoice saved'); }
+            return false;
         };
         window.viewInvoiceDetail = function(id) {
             const inv = gInvoice(id); if(!inv) return;
@@ -553,7 +618,9 @@
             }).join('') || '<div class="empty-state">No payments</div>';
         }
         window.openPaymentModal = function() {
-            const credOptions = appData.creditors.map(c=>`<option value="${c.id}">${c.name}</option>`).join('');
+            const sortedCreds = sortCreditorsAlpha([...appData.creditors]);
+            const credOptions = sortedCreds.map(c=>`<option value="${c.id}">${c.name}</option>`).join('');
+            const nextEntry = appData.entryCounter; // will be updated when saving
             openModal(`
                 <h3>Record Payment</h3>
                 <form id="splitPaymentForm" style="display:flex;flex-direction:column;gap:12px;">
@@ -563,7 +630,7 @@
                         <div class="form-group"><label>Total Amount *</label><input type="number" step="0.01" id="payTotal" required oninput="updateAllocationBalance()"></div>
                     </div>
                     <div id="invoiceAllocations"><p style="color:var(--text2);">Select a creditor first</p></div>
-                    <div class="form-group"><label>Entry No</label><input id="payEntry" value="${appData.entryCounter}" readonly></div>
+                    <div class="form-group"><label>Entry No</label><input id="payEntry" value="${nextEntry}" readonly></div>
                     <button type="submit" class="btn btn-primary">Record Payment</button>
                 </form>
             `);
@@ -603,23 +670,31 @@
                 const credId = document.getElementById('payCreditor').value;
                 const totalAmount = parseFloat(document.getElementById('payTotal').value);
                 const date = document.getElementById('payDate').value;
-                const entry = parseInt(document.getElementById('payEntry').value);
-                if (!credId || isNaN(totalAmount) || totalAmount<=0) return showToast('Fill required fields');
+                let entryNumber = parseInt(document.getElementById('payEntry').value);
+                if (!credId || isNaN(totalAmount) || totalAmount<=0) { showToast('Fill required fields'); return; }
                 const allocInputs = document.querySelectorAll('.alloc-amount');
                 const allocations = [];
                 let sum = 0;
+                const seenInvoices = new Set();
+                let duplicateInvoice = false;
                 allocInputs.forEach(inp => {
                     const val = parseFloat(inp.value)||0;
                     if (val > 0) {
+                        if (seenInvoices.has(inp.dataset.inv)) { duplicateInvoice = true; return; }
+                        seenInvoices.add(inp.dataset.inv);
                         allocations.push({ invoiceId: inp.dataset.inv, amount: val });
                         sum += val;
                     }
                 });
-                if (allocations.length===0) return showToast('Allocate at least one invoice');
-                if (Math.abs(sum - totalAmount) > 0.01) return showToast('Allocation total must match payment amount');
-                const pay = { creditorId: credId, paymentDate: date, allocations, entryNumber: entry };
-                await savePayment(pay);
-                closeModalDirect(); showToast('Payment recorded');
+                if (duplicateInvoice) { showToast('Cannot allocate the same invoice twice in one payment'); return; }
+                if (allocations.length===0) { showToast('Allocate at least one invoice'); return; }
+                if (Math.abs(sum - totalAmount) > 0.01) { showToast('Allocation total must match payment amount'); return; }
+                // Assign new entry number
+                entryNumber = await getNextId('entry');
+                document.getElementById('payEntry').value = entryNumber;
+                const pay = { creditorId: credId, paymentDate: date, allocations, entryNumber: entryNumber };
+                const saved = await savePayment(pay);
+                if (saved) { closeModalDirect(); showToast('Payment recorded'); }
             });
         };
         window.deletePayment = async function(id) {
@@ -641,9 +716,10 @@
         }
         window.openDebitNoteModal = function() {
             const invOptions = appData.invoices.map(inv=>`<option value="${inv.id}">#${inv.invoiceNumber} (${fc(getOutstanding(inv))} left)</option>`).join('');
+            const nextEntry = appData.entryCounter;
             openModal(`<h3>Create Debit Note</h3>
-                <form onsubmit="handleSaveDebitNote(event)" style="display:flex;flex-direction:column;gap:12px;">
-                    <div class="form-grid"><div class="form-group"><label>Invoice *</label><select id="dnInvoice" required>${invOptions}</select></div><div class="form-group"><label>DN Number *</label><input id="dnNumber" value="DN-${appData.debitNotes.length+1}" required></div><div class="form-group"><label>Amount *</label><input type="number" step="0.01" id="dnAmount" required></div><div class="form-group"><label>Entry No</label><input id="dnEntry" value="${appData.entryCounter}" readonly></div></div>
+                <form onsubmit="return handleSaveDebitNote(event)" style="display:flex;flex-direction:column;gap:12px;">
+                    <div class="form-grid"><div class="form-group"><label>Invoice *</label><select id="dnInvoice" required>${invOptions}</select></div><div class="form-group"><label>DN Number *</label><input id="dnNumber" value="DN-${appData.debitNotes.length+1}" required></div><div class="form-group"><label>Amount *</label><input type="number" step="0.01" id="dnAmount" required></div><div class="form-group"><label>Entry No</label><input id="dnEntry" value="${nextEntry}" readonly></div></div>
                     <div class="form-group"><label>Reason</label><textarea id="dnReason"></textarea></div>
                     <button type="submit" class="btn btn-primary">Create</button>
                 </form>`);
@@ -654,13 +730,16 @@
             const amount = parseFloat(document.getElementById('dnAmount').value);
             const number = document.getElementById('dnNumber').value.trim();
             const reason = document.getElementById('dnReason').value.trim();
-            const entry = parseInt(document.getElementById('dnEntry').value);
+            let entryNumber = parseInt(document.getElementById('dnEntry').value);
             const inv = gInvoice(invId);
-            if (!invId || isNaN(amount) || amount<=0 || !number) return showToast('Invalid');
-            if (amount > getOutstanding(inv)) return showToast('Exceeds outstanding');
-            const dn = { invoiceId: invId, creditorId: inv.creditorId, debitNoteNumber: number, amount, date: todayStr(), reason, entryNumber: entry };
-            await saveDebitNote(dn);
-            closeModalDirect(); showToast('Debit note created');
+            if (!invId || isNaN(amount) || amount<=0 || !number) { showToast('Invalid input'); return false; }
+            if (amount > getOutstanding(inv)) { showToast('Exceeds outstanding'); return false; }
+            entryNumber = await getNextId('entry');
+            document.getElementById('dnEntry').value = entryNumber;
+            const dn = { invoiceId: invId, creditorId: inv.creditorId, debitNoteNumber: number, amount, date: todayStr(), reason, entryNumber: entryNumber };
+            const saved = await saveDebitNote(dn);
+            if (saved) { closeModalDirect(); showToast('Debit note created'); }
+            return false;
         };
         window.deleteDebitNote = async function(id) {
             if (!confirm('Delete debit note?')) return;
@@ -698,7 +777,7 @@
             }
         };
 
-        function creditorSelectHTML(id) { return `<select id="${id}"><option value="">All</option>${appData.creditors.map(c=>`<option value="${c.id}">${c.name}</option>`).join('')}</select>`; }
+        function creditorSelectHTML(id) { return `<select id="${id}"><option value="">All</option>${sortCreditorsAlpha([...appData.creditors]).map(c=>`<option value="${c.id}">${c.name}</option>`).join('')}</select>`; }
         function statusSelectHTML(id) { return `<select id="${id}"><option value="">All</option><option value="pending">Pending</option><option value="paid">Paid</option><option value="overdue">Overdue</option></select>`; }
         function dateInputHTML(id) { return `<input type="date" id="${id}">`; }
 
@@ -754,17 +833,17 @@
                 return true;
             });
             document.getElementById('invoiceTable').innerHTML = `<table class="report-table"><thead><tr><th>Entry</th><th>Invoice#</th><th>Creditor</th><th>Date</th><th>Due</th><th>Taxable</th><th>IGST</th><th>CGST</th><th>SGST</th><th>Total</th><th>Outstanding</th><th>Status</th></tr></thead><tbody>${list.map(inv=>{
-                const status = getInvoiceStatus(inv);
-                return `<tr><td>${inv.entryNumber}</td><td>${inv.invoiceNumber}</td><td>${gcn(inv.creditorId)}</td><td>${fd(inv.invoiceDate)}</td><td>${fd(inv.dueDate)}</td><td>${fc(inv.taxableAmount)}</td><td>${fc(inv.igstAmount)}</td><td>${fc(inv.cgstAmount)}</td><td>${fc(inv.sgstAmount)}</td><td>${fc(inv.totalAmount)}</td><td style="font-weight:600">${fc(getOutstanding(inv))}</td><td><span class="badge badge-${status}">${status}</span></td></tr>`;
+                const st = getInvoiceStatus(inv);
+                return `<tr><td>${inv.entryNumber}</td><td>${inv.invoiceNumber}</td><td>${gcn(inv.creditorId)}</td><td>${fd(inv.invoiceDate)}</td><td>${fd(inv.dueDate)}</td><td>${fc(inv.taxableAmount)}</td><td>${fc(inv.igstAmount)}</td><td>${fc(inv.cgstAmount)}</td><td>${fc(inv.sgstAmount)}</td><td>${fc(inv.totalAmount)}</td><td style="font-weight:600">${fc(getOutstanding(inv))}</td><td><span class="badge badge-${st}">${st}</span></td></tr>`;
             }).join('')}</tbody></table>`;
         };
 
         function buildPaymentRegister(container) {
             container.innerHTML = `
             <div class="report-filter-bar">
-                <div class="form-group"><label>Creditor</label>${creditorSelectHTML('payCreditor')}</div>
-                <div class="form-group"><label>From</label>${dateInputHTML('payFrom')}</div>
-                <div class="form-group"><label>To</label>${dateInputHTML('payTo')}</div>
+                <div class="form-group"><label>Creditor</label>${creditorSelectHTML('payRptCreditor')}</div>
+                <div class="form-group"><label>From</label>${dateInputHTML('payRptFrom')}</div>
+                <div class="form-group"><label>To</label>${dateInputHTML('payRptTo')}</div>
                 <button class="btn btn-primary btn-sm" onclick="generatePaymentRegister()">Generate</button>
                 <button class="btn btn-outline btn-sm" onclick="window.print()">🖨️ Print</button>
                 <button class="btn btn-outline btn-sm" onclick="exportCSV('payment')">📥 CSV</button>
@@ -773,9 +852,9 @@
             generatePaymentRegister();
         }
         window.generatePaymentRegister = function() {
-            const credId = document.getElementById('payCreditor')?.value;
-            const from = document.getElementById('payFrom')?.value;
-            const to = document.getElementById('payTo')?.value;
+            const credId = document.getElementById('payRptCreditor')?.value;
+            const from = document.getElementById('payRptFrom')?.value;
+            const to = document.getElementById('payRptTo')?.value;
             let list = appData.payments.filter(p=>{
                 if (credId && p.creditorId!==credId) return false;
                 if (from && p.paymentDate < from) return false;
@@ -784,16 +863,17 @@
             });
             document.getElementById('paymentTable').innerHTML = `<table class="report-table"><thead><tr><th>Entry</th><th>Creditor</th><th>Date</th><th>Amount</th><th>Invoices Covered</th></tr></thead><tbody>${list.map(p=>{
                 const allocText = p.allocations ? p.allocations.map(a=>`${gInvoice(a.invoiceId)?.invoiceNumber||'???'}: ${fc(a.amount)}`).join(', ') : (p.amount ? fc(p.amount) : '');
-                return `<tr><td>${p.entryNumber}</td><td>${gcn(p.creditorId)}</td><td>${fd(p.paymentDate)}</td><td>${fc(p.allocations ? p.allocations.reduce((s,a)=>s+parseFloat(a.amount),0) : p.amount)}</td><td>${allocText}</td></tr>`;
+                const totalAmt = p.allocations ? p.allocations.reduce((s,a)=>s+parseFloat(a.amount),0) : p.amount;
+                return `<tr><td>${p.entryNumber}</td><td>${gcn(p.creditorId)}</td><td>${fd(p.paymentDate)}</td><td>${fc(totalAmt)}</td><td>${allocText}</td></tr>`;
             }).join('')}</tbody></table>`;
         };
 
         function buildDebitNoteRegister(container) {
             container.innerHTML = `
             <div class="report-filter-bar">
-                <div class="form-group"><label>Creditor</label>${creditorSelectHTML('dnCreditor')}</div>
-                <div class="form-group"><label>From</label>${dateInputHTML('dnFrom')}</div>
-                <div class="form-group"><label>To</label>${dateInputHTML('dnTo')}</div>
+                <div class="form-group"><label>Creditor</label>${creditorSelectHTML('dnRptCreditor')}</div>
+                <div class="form-group"><label>From</label>${dateInputHTML('dnRptFrom')}</div>
+                <div class="form-group"><label>To</label>${dateInputHTML('dnRptTo')}</div>
                 <button class="btn btn-primary btn-sm" onclick="generateDebitNoteRegister()">Generate</button>
                 <button class="btn btn-outline btn-sm" onclick="window.print()">🖨️ Print</button>
                 <button class="btn btn-outline btn-sm" onclick="exportCSV('debitnote')">📥 CSV</button>
@@ -802,9 +882,9 @@
             generateDebitNoteRegister();
         }
         window.generateDebitNoteRegister = function() {
-            const credId = document.getElementById('dnCreditor')?.value;
-            const from = document.getElementById('dnFrom')?.value;
-            const to = document.getElementById('dnTo')?.value;
+            const credId = document.getElementById('dnRptCreditor')?.value;
+            const from = document.getElementById('dnRptFrom')?.value;
+            const to = document.getElementById('dnRptTo')?.value;
             let list = appData.debitNotes.filter(d=>{
                 if (credId && d.creditorId!==credId) return false;
                 if (from && d.date < from) return false;
@@ -902,9 +982,9 @@
                     filename = 'invoice_register.csv';
                     break;
                 case 'payment':
-                    const payCred = document.getElementById('payCreditor')?.value;
-                    const payFrom = document.getElementById('payFrom')?.value;
-                    const payTo = document.getElementById('payTo')?.value;
+                    const payCred = document.getElementById('payRptCreditor')?.value;
+                    const payFrom = document.getElementById('payRptFrom')?.value;
+                    const payTo = document.getElementById('payRptTo')?.value;
                     let pays = appData.payments.filter(p=>{
                         if(payCred && p.creditorId!==payCred) return false;
                         if(payFrom && p.paymentDate < payFrom) return false;
@@ -913,11 +993,12 @@
                     });
                     data = pays.map(p=>{
                         const allocText = p.allocations ? p.allocations.map(a=>`${gInvoice(a.invoiceId)?.invoiceNumber||'???'}:${a.amount}`).join('|') : '';
+                        const totalAmt = p.allocations ? p.allocations.reduce((s,a)=>s+parseFloat(a.amount),0) : p.amount;
                         return {
                             Entry: p.entryNumber,
                             Creditor: gcn(p.creditorId),
                             Date: p.paymentDate,
-                            Amount: p.allocations ? p.allocations.reduce((s,a)=>s+parseFloat(a.amount),0) : p.amount,
+                            Amount: totalAmt,
                             Allocations: allocText
                         };
                     });
@@ -925,9 +1006,9 @@
                     filename = 'payment_register.csv';
                     break;
                 case 'debitnote':
-                    const dnCred = document.getElementById('dnCreditor')?.value;
-                    const dnFrom = document.getElementById('dnFrom')?.value;
-                    const dnTo = document.getElementById('dnTo')?.value;
+                    const dnCred = document.getElementById('dnRptCreditor')?.value;
+                    const dnFrom = document.getElementById('dnRptFrom')?.value;
+                    const dnTo = document.getElementById('dnRptTo')?.value;
                     let dns = appData.debitNotes.filter(d=>{
                         if(dnCred && d.creditorId!==dnCred) return false;
                         if(dnFrom && d.date < dnFrom) return false;
@@ -1009,30 +1090,55 @@
                 try {
                     const data = JSON.parse(e.target.result);
                     if (!data.creditors || !data.invoices) throw new Error('Invalid format');
-                    if (confirm('Restore backup? This will replace all current data.')) {
-                        const uid = currentUser.uid;
-                        // Delete all existing user data
-                        const batch = db.batch();
-                        const colls = ['creditors','invoices','payments','debitNotes','settings','counters'];
-                        for (const coll of colls) {
-                            const snap = await db.collection(coll).where('userId','==',uid).get();
-                            snap.docs.forEach(d => batch.delete(d.ref));
-                        }
-                        await batch.commit();
-                        // Write backup data with new IDs
-                        const writeBatch = db.batch();
-                        // Credits
-                        data.creditors.forEach(c => {
-                            const ref = db.collection('creditors').doc();
-                            writeBatch.set(ref, { ...c, userId: uid, id: ref.id });
-                        });
-                        // Invoices (map old creditor IDs? Too complex, skip for now – user must re-enter manually)
-                        // Simplified: just clear and tell user to re-enter
-                        await writeBatch.commit();
-                        await loadAllData();
-                        closeModalDirect();
-                        showToast('Backup data structure partially restored. Please verify.');
+                    if (!confirm('Restore backup? This will replace all your current data.')) return;
+                    const uid = currentUser.uid;
+                    // Delete all existing user data
+                    const batch = db.batch();
+                    const colls = ['creditors','invoices','payments','debitNotes','settings','counters'];
+                    for (const coll of colls) {
+                        const snap = await db.collection(coll).where('userId','==',uid).get();
+                        snap.docs.forEach(d => batch.delete(d.ref));
                     }
+                    await batch.commit();
+                    // Write imported data with fresh IDs
+                    const writeBatch = db.batch();
+                    const credMap = new Map();
+                    for (const c of data.creditors) {
+                        const newRef = db.collection('creditors').doc();
+                        credMap.set(c.id, newRef.id);
+                        writeBatch.set(newRef, { ...c, userId: uid, id: newRef.id });
+                    }
+                    const invMap = new Map();
+                    for (const inv of data.invoices) {
+                        const newRef = db.collection('invoices').doc();
+                        invMap.set(inv.id, newRef.id);
+                        writeBatch.set(newRef, { ...inv, userId: uid, id: newRef.id, creditorId: credMap.get(inv.creditorId) || inv.creditorId });
+                    }
+                    for (const pay of data.payments) {
+                        const newRef = db.collection('payments').doc();
+                        const newAllocs = pay.allocations ? pay.allocations.map(a=>({ ...a, invoiceId: invMap.get(a.invoiceId) || a.invoiceId })) : [];
+                        const newPay = { ...pay, userId: uid, id: newRef.id, creditorId: credMap.get(pay.creditorId) || pay.creditorId, allocations: newAllocs };
+                        if (!newPay.allocations.length && pay.invoiceId) {
+                            newPay.allocations = [{ invoiceId: invMap.get(pay.invoiceId) || pay.invoiceId, amount: pay.amount }];
+                            delete newPay.invoiceId; delete newPay.amount;
+                        }
+                        writeBatch.set(newRef, newPay);
+                    }
+                    for (const dn of data.debitNotes) {
+                        const newRef = db.collection('debitNotes').doc();
+                        writeBatch.set(newRef, { ...dn, userId: uid, id: newRef.id, creditorId: credMap.get(dn.creditorId) || dn.creditorId, invoiceId: invMap.get(dn.invoiceId) || dn.invoiceId });
+                    }
+                    writeBatch.set(db.collection('settings').doc(uid), data.settings || { myState: 'Delhi' });
+                    const maxCred = data.creditors.length ? Math.max(...data.creditors.map(c=>parseInt(c.id)||0)) + 1 : 1;
+                    const maxInv = data.invoices.length ? Math.max(...data.invoices.map(i=>parseInt(i.id)||0)) + 1 : 1;
+                    const maxPay = data.payments.length ? Math.max(...data.payments.map(p=>parseInt(p.id)||0)) + 1 : 1;
+                    const maxDn = data.debitNotes.length ? Math.max(...data.debitNotes.map(d=>parseInt(d.id)||0)) + 1 : 1;
+                    const maxEntry = Math.max(maxCred, maxInv, maxPay, maxDn, data.entryCounter || 1);
+                    writeBatch.set(db.collection('counters').doc(uid), { creditor: maxCred, invoice: maxInv, payment: maxPay, debitNote: maxDn, entry: maxEntry });
+                    await writeBatch.commit();
+                    await loadAllData();
+                    closeModalDirect();
+                    showToast('Backup restored successfully');
                 } catch(ex) { showToast('Invalid backup file'); }
             };
             reader.readAsText(file);
